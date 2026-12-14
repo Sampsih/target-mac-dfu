@@ -116,6 +116,12 @@ struct CoreTests {
             filename: "fixture.ipsw",
             beta: false
         )
+        try expect(firmware.validFileMetadata, "plain IPSW filename")
+        for filename in ["../other.ipsw", "folder/file.ipsw", "/tmp/file.ipsw", "file.txt", ".hidden.ipsw", "file\n.ipsw"] {
+            let item = Firmware(version: "1", build: "1", date: "", size: 0, url: firmware.url,
+                                sha1: "", sha256: nil, filename: filename, beta: nil)
+            try expect(!item.validFileMetadata, "reject invalid filename")
+        }
         let report = try IPSWValidator.validate(
             url: archive,
             firmware: firmware,

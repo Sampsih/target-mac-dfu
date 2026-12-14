@@ -43,7 +43,7 @@ Add one object to `devices` for each supported model. The app selects the object
 | `signed` | yes | Only `true` entries are displayed. This is catalog metadata and does not bypass Apple verification. |
 | `date` | no | Release date in `YYYY-MM-DD` format. |
 | `size` | no | Exact file size in bytes. Use `0` to skip the size comparison. |
-| `filename` | no | Saved filename. It is inferred from the URL when omitted. |
+| `filename` | no | A plain `.ipsw` filename without a path, leading dot or control characters. Inferred from the URL when omitted. |
 | `sha256` | recommended | A 64-character hexadecimal SHA-256 digest. |
 | `sha1` | no | A 40-character SHA-1 digest for older catalogs. |
 | `beta` | no | Set to `true` for beta/RC entries. Prerelease display must also be enabled in settings. |
