@@ -101,6 +101,12 @@ struct Firmware: Codable, Identifiable, Hashable {
     let beta: Bool?
 
     var id: String { build + url }
+    var validFileMetadata: Bool {
+        size >= 0 && size <= Int64.max - 2_000_000_000 &&
+        filename.lowercased().hasSuffix(".ipsw") && !filename.hasPrefix(".") &&
+        !filename.contains("/") && !filename.contains("\\") &&
+        filename.rangeOfCharacter(from: .controlCharacters) == nil
+    }
     var sizeText: String { ByteCountFormatter.string(fromByteCount: size, countStyle: .file) }
     var isBeta: Bool {
         if let beta { return beta }

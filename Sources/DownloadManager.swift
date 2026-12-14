@@ -17,7 +17,8 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private var session: URLSession!
     private var task: URLSessionDownloadTask?
-    private let context = DownloadContext()
+    private var destination: URL?
+    private var pausing = false
     private var lastSampleDate = Date()
     private var lastSampleBytes: Int64 = 0
     private var demoTask: Task<Void, Never>?
@@ -25,9 +26,8 @@ final class DownloadManager: NSObject, ObservableObject {
     private let resumeDataURL: URL
     private let resumeMetadataURL: URL
 
-    override private init() {
-        let support = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Target Mac DFU", isDirectory: true)
+    init(support: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Target Mac DFU", isDirectory: true)) {
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         resumeDataURL = support.appendingPathComponent("download.resume")
         resumeMetadataURL = support.appendingPathComponent("download.json")
@@ -45,6 +45,10 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func start(firmware: Firmware, directory: URL, demo: Bool = false) {
+        guard !phase.isActive, firmware.validFileMetadata else {
+            onCompletion?(.failure(AppError.message("Invalid IPSW file metadata.")))
+            return
+        }
         cancel(removeResumeData: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let destination = directory.appendingPathComponent(firmware.filename)
@@ -55,8 +59,8 @@ final class DownloadManager: NSObject, ObservableObject {
         totalBytes = firmware.size
         speedBytesPerSecond = 0
         estimatedSecondsRemaining = nil
-        context.configure(firmware: firmware, destination: destination)
-        persistMetadata(firmware: firmware, directory: directory)
+        self.destination = destination
+        if !demo { persistMetadata(firmware: firmware, directory: directory) }
         demoModeActive = demo
 
         if FileManager.default.fileExists(atPath: destination.path) {
@@ -90,33 +94,38 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func pause() {
         guard phase == .downloading else { return }
+        guard !pausing else { return }
+        speedBytesPerSecond = 0
+        estimatedSecondsRemaining = nil
         if let demoTask {
             demoTask.cancel()
             self.demoTask = nil
             phase = .paused
             return
         }
-        context.setPausing(true)
-        task?.cancel { [weak self] data in
+        guard let current = task else { return }
+        pausing = true
+        current.cancel { [weak self] data in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.task === current else { return }
+                try? FileManager.default.removeItem(at: self.resumeDataURL)
                 if let data { try? data.write(to: self.resumeDataURL, options: .atomic) }
                 self.task = nil
                 self.phase = .paused
-                self.context.setPausing(false)
+                self.pausing = false
             }
         }
     }
 
     func resume() {
         guard phase == .paused else { return }
-        if demoModeActive, let firmware = activeFirmware, let destination = context.destination() {
+        if demoModeActive, let firmware = activeFirmware, let destination = self.destination {
             startDemoDownload(destination: destination, size: max(1, firmware.size))
             return
         }
         guard let firmware = activeFirmware else { return }
         guard let data = try? Data(contentsOf: resumeDataURL) else {
-            if let destination = context.destination() {
+            if let destination = self.destination {
                 start(firmware: firmware, directory: destination.deletingLastPathComponent(), demo: demoModeActive)
             }
             return
@@ -129,12 +138,13 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func cancel(removeResumeData: Bool = true) {
+        guard phase != .validating else { return }
         demoTask?.cancel()
         demoTask = nil
         demoModeActive = false
         task?.cancel()
         task = nil
-        context.setPausing(false)
+        pausing = false
         if removeResumeData { clearResumeFiles() }
         if phase != .completed {
             phase = .idle
@@ -148,7 +158,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func prepareForTermination(completion: @escaping () -> Void) {
         guard phase == .downloading, let task else { completion(); return }
-        context.setPausing(true)
+        pausing = true
         task.cancel { [weak self] data in
             Task { @MainActor in
                 if let self, let data { try? data.write(to: self.resumeDataURL, options: .atomic) }
@@ -158,25 +168,28 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     var progressText: String {
-        let percent = Int((progress * 100).rounded())
+        let percent = Int(progress * 100)
         let written = ByteCountFormatter.string(fromByteCount: bytesWritten, countStyle: .file)
-        let total = totalBytes > 0
-            ? ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
-            : "—"
+        guard totalBytes > 0 else { return written }
+        let total = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
         return "\(percent)% · \(written) / \(total)"
     }
 
-    var speedText: String {
+    var progressValue: Double? { totalBytes > 0 ? progress : nil }
+
+    func speedText(_ language: AppLanguage) -> String {
         guard speedBytesPerSecond > 0 else { return "" }
-        return ByteCountFormatter.string(fromByteCount: Int64(speedBytesPerSecond), countStyle: .file) + "/с"
+        return ByteCountFormatter.string(fromByteCount: Int64(speedBytesPerSecond), countStyle: .file) + (language == .russian ? "/с" : "/s")
     }
 
     private func startDemoDownload(destination: URL, size: Int64) {
         phase = .downloading
+        let firstStep = min(100, Int(progress * 100) + 1)
         demoTask = Task { [weak self] in
-            for step in 1...100 {
+            for step in firstStep...100 {
                 guard !Task.isCancelled, let self else { return }
                 try? await Task.sleep(nanoseconds: 25_000_000)
+                guard !Task.isCancelled else { return }
                 self.progress = Double(step) / 100
                 self.totalBytes = size
                 self.bytesWritten = Int64(Double(size) * self.progress)
@@ -185,7 +198,7 @@ final class DownloadManager: NSObject, ObservableObject {
             guard !Task.isCancelled, let self else { return }
             let data = Data(repeating: 0x54, count: Int(min(size, 10_000_000)))
             do {
-                try data.write(to: destination, options: .atomic)
+                try data.write(to: destination, options: .withoutOverwriting)
                 self.complete(destination)
             } catch { self.fail(error) }
         }
@@ -194,11 +207,13 @@ final class DownloadManager: NSObject, ObservableObject {
     private func restorePausedDownload() {
         guard let data = try? Data(contentsOf: resumeMetadataURL),
               let metadata = try? JSONDecoder.history.decode(ResumeMetadata.self, from: data),
+              metadata.firmware.validFileMetadata,
+              (try? IPSWValidator.validateDownloadURL(metadata.firmware.url)) != nil,
               FileManager.default.fileExists(atPath: resumeDataURL.path) else { return }
         activeFirmware = metadata.firmware
         let destination = URL(fileURLWithPath: metadata.destinationDirectory, isDirectory: true)
             .appendingPathComponent(metadata.firmware.filename)
-        context.configure(firmware: metadata.firmware, destination: destination)
+        self.destination = destination
         totalBytes = metadata.firmware.size
         phase = .paused
     }
@@ -227,43 +242,59 @@ final class DownloadManager: NSObject, ObservableObject {
         estimatedSecondsRemaining = nil
         phase = .completed
         clearResumeFiles()
-        CacheInspector.prune(
-            directory: url.deletingLastPathComponent(),
-            limitGB: AppSettings.shared.cacheLimitGB,
-            excluding: url
-        )
+        if !demoModeActive {
+            CacheInspector.prune(
+                directory: url.deletingLastPathComponent(),
+                limitGB: AppSettings.shared.cacheLimitGB,
+                excluding: url
+            )
+        }
         onCompletion?(.success(url))
     }
 
     private func fail(_ error: Error) {
+        task = nil
+        clearResumeFiles()
         phase = .failed(error.localizedDescription)
         speedBytesPerSecond = 0
         estimatedSecondsRemaining = nil
         onCompletion?(.failure(error))
     }
 
-    private func validateAndComplete(_ url: URL, firmware: Firmware) {
+    private func validateAndComplete(_ url: URL, firmware: Firmware, movingTo destination: URL? = nil) {
         phase = .validating
         speedBytesPerSecond = 0
         estimatedSecondsRemaining = nil
-        Task { [weak self] in
+        Task {
             do {
-                _ = try await Task.detached {
-                    try IPSWValidator.validate(url: url, firmware: firmware)
+                let report = try await Task.detached {
+                    let report = try IPSWValidator.validate(url: url, firmware: firmware)
+                    if let destination {
+                        // Never replace an IPSW created by someone else during the transfer.
+                        try FileManager.default.moveItem(at: url, to: destination)
+                        CacheInspector.markManaged(destination)
+                    }
+                    return report
                 }.value
-                self?.complete(url)
+                totalBytes = report.fileSize
+                complete(destination ?? url)
             } catch {
-                let invalid = url.deletingPathExtension()
-                    .appendingPathExtension("invalid.ipsw")
-                try? FileManager.default.removeItem(at: invalid)
-                try? FileManager.default.moveItem(at: url, to: invalid)
-                self?.fail(error)
+                if destination != nil { try? FileManager.default.removeItem(at: url) }
+                fail(error)
             }
         }
     }
 }
 
 extension DownloadManager: URLSessionDownloadDelegate {
+    nonisolated func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(request.url?.scheme?.lowercased() == "https" ? request : nil)
+    }
+
     nonisolated func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
@@ -272,18 +303,17 @@ extension DownloadManager: URLSessionDownloadDelegate {
         totalBytesExpectedToWrite: Int64
     ) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.task === downloadTask, !self.pausing else { return }
             let now = Date()
             let elapsed = now.timeIntervalSince(self.lastSampleDate)
             if elapsed >= 0.5 {
-                self.speedBytesPerSecond = Double(totalBytesWritten - self.lastSampleBytes) / elapsed
+                self.speedBytesPerSecond = Double(max(0, totalBytesWritten - self.lastSampleBytes)) / elapsed
                 self.lastSampleDate = now
                 self.lastSampleBytes = totalBytesWritten
             }
             self.bytesWritten = totalBytesWritten
             if totalBytesExpectedToWrite > 0 { self.totalBytes = totalBytesExpectedToWrite }
-            let denominator = max(1, self.totalBytes)
-            self.progress = min(1, Double(totalBytesWritten) / Double(denominator))
+            self.progress = self.totalBytes > 0 ? min(1, Double(totalBytesWritten) / Double(self.totalBytes)) : 0
             if self.speedBytesPerSecond > 0, self.totalBytes > totalBytesWritten {
                 self.estimatedSecondsRemaining = Double(self.totalBytes - totalBytesWritten) / self.speedBytesPerSecond
             } else {
@@ -297,30 +327,26 @@ extension DownloadManager: URLSessionDownloadDelegate {
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        let destination = context.destination()
-        var result: Result<URL, Error>
-        if let destination {
-            do {
-                try FileManager.default.createDirectory(
-                    at: destination.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try? FileManager.default.removeItem(at: destination)
-                try FileManager.default.moveItem(at: location, to: destination)
-                result = .success(destination)
-            } catch { result = .failure(error) }
-        } else {
-            result = .failure(AppError.message("Потеряна папка назначения загрузки."))
+        // URLSession removes location when this delegate method returns. Claim only a
+        // unique temporary file until the main actor verifies the task's identity.
+        let staged = location.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".ipsw")
+        let result = Result {
+            guard let response = downloadTask.response as? HTTPURLResponse,
+                  (200...299).contains(response.statusCode), response.url?.scheme?.lowercased() == "https" else {
+                throw URLError(.badServerResponse)
+            }
+            try FileManager.default.moveItem(at: location, to: staged)
         }
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.task === downloadTask, let firmware = self.activeFirmware,
+                  let destination = self.destination else {
+                if case .success = result { try? FileManager.default.removeItem(at: staged) }
+                return
+            }
+            self.task = nil
+            self.pausing = false
             switch result {
-            case .success(let url):
-                if let firmware = self.activeFirmware {
-                    self.validateAndComplete(url, firmware: firmware)
-                } else {
-                    self.fail(AppError.message("Потеряны сведения о загруженной прошивке."))
-                }
+            case .success: self.validateAndComplete(staged, firmware: firmware, movingTo: destination)
             case .failure(let error): self.fail(error)
             }
         }
@@ -336,7 +362,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
         let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard self.task === task, !self.context.isPausing() else { return }
+            guard self.task === task, !self.pausing else { return }
             if let resumeData {
                 try? resumeData.write(to: self.resumeDataURL, options: .atomic)
                 self.task = nil
@@ -348,17 +374,4 @@ extension DownloadManager: URLSessionDownloadDelegate {
             }
         }
     }
-}
-
-private final class DownloadContext: @unchecked Sendable {
-    private let lock = NSLock()
-    private var destinationURL: URL?
-    private var pausing = false
-
-    func configure(firmware: Firmware, destination: URL) {
-        lock.lock(); destinationURL = destination; pausing = false; lock.unlock()
-    }
-    func destination() -> URL? { lock.lock(); defer { lock.unlock() }; return destinationURL }
-    func setPausing(_ value: Bool) { lock.lock(); pausing = value; lock.unlock() }
-    func isPausing() -> Bool { lock.lock(); defer { lock.unlock() }; return pausing }
 }

@@ -12,6 +12,8 @@ struct AppModelTests {
             url: "https://updates.cdn-apple.com/test.ipsw", sha1: "", sha256: nil,
             filename: "test-\(UUID().uuidString).ipsw", beta: false)
         let downloadPhase = model.downloads.phase
+        let initialFirmware = model.selectedFirmware!
+        try await testDownloads(initialFirmware)
 
         model.requestRecovery()
         try expect(model.busy && model.preflightRunning && model.controlsLocked, "Restore request locks controls synchronously")
@@ -37,6 +39,20 @@ struct AppModelTests {
         try expect(model.preflightChecks.first { $0.id == "device" }?.state == .failed, "disconnected target fails preflight")
         try expect(!model.controlsLocked && backend.restoreCalls == 0, "connection failure releases the gate without Restore")
 
+        backend.disconnected = false
+        model.firmwares = [initialFirmware]
+        model.deviceName = "Old Mac"
+        model.lastCatalogRefresh = Date()
+        await model.refreshDevice(silent: true)
+        try expect(model.device?.ecid == "0x5678" && model.deviceName != "Old Mac", "new target replaces old name")
+        try expect(model.firmwares.isEmpty && model.selectedFirmware == nil && model.lastCatalogRefresh == nil,
+                   "device change invalidates catalog and selection even when refresh fails")
+        try expect(model.preflightChecks.isEmpty, "old readiness checks discarded")
+        model.selectedFirmware = initialFirmware
+        model.preflightChecks = [PreflightCheck(id: "test", state: .passed, title: "", detail: "")]
+        model.selectedFirmware = nil
+        try expect(!model.preflightReady, "selection change resets readiness")
+
         model.sessionPhase = .completed
         model.status = "Completed"
         model.detail = "Next steps remain visible"
@@ -52,6 +68,46 @@ struct AppModelTests {
             try expect(!AppModel.completionDetail(for: "MacBookPro16,1", language: language).isEmpty, "T2 completion guidance")
         }
         print("App model tests passed")
+    }
+
+    @MainActor
+    private static func testDownloads(_ firmware: Firmware) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let downloads = DownloadManager(support: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try expect(downloads.progressValue == nil && !downloads.progressText.contains("%"), "unknown size is indeterminate")
+        downloads.start(firmware: firmware, directory: directory, demo: true)
+        for _ in 0..<100 {
+            if downloads.progress > 0 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let pausedAt = downloads.progress
+        downloads.pause()
+        try await Task.sleep(nanoseconds: 60_000_000)
+        try expect(pausedAt > 0 && downloads.progress == pausedAt && downloads.speedBytesPerSecond == 0, "pause freezes progress and clears speed")
+        downloads.resume()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        try expect(downloads.progress > pausedAt, "resume continues from pause")
+        downloads.cancel()
+        try await Task.sleep(nanoseconds: 60_000_000)
+        try expect(downloads.phase == .idle && downloads.progress == 0, "cancel ignores late progress")
+
+        let existing = directory.appendingPathComponent(firmware.filename)
+        let original = Data("user file".utf8)
+        try original.write(to: existing)
+        downloads.start(firmware: firmware, directory: directory)
+        for _ in 0..<100 {
+            if downloads.phase != .validating { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard case .failed = downloads.phase else { throw TestFailure("bad archive accepted") }
+        let preserved = try Data(contentsOf: existing)
+        try expect(preserved == original, "failed validation leaves the existing file alone")
+        try original.write(to: directory.appendingPathComponent("other.part"))
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("folder.ipsw"), withIntermediateDirectories: false)
+        try expect(CacheInspector.ipswFiles(in: directory).isEmpty, "unmanaged files and folders are not cache")
+        CacheInspector.markManaged(existing)
+        try expect(CacheInspector.ipswFiles(in: directory).map(\.lastPathComponent) == [firmware.filename], "only app-owned files are cache")
     }
 
     @MainActor

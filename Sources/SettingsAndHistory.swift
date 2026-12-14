@@ -191,14 +191,28 @@ extension JSONDecoder {
 }
 
 enum CacheInspector {
+    // A user-selected folder can also hold unrelated downloads and personal archives.
+    private static let marker = "local.targetmac.dfu.managed"
+
+    static func markManaged(_ url: URL) {
+        var value: UInt8 = 1
+        _ = setxattr(url.path, marker, &value, 1, 0, XATTR_NOFOLLOW)
+    }
+
     static func ipswFiles(in directory: URL) -> [URL] {
-        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles]
         )) ?? []
-        return files.filter { ["ipsw", "part"].contains($0.pathExtension.lowercased()) }
+        return files.filter { file in
+            guard file.pathExtension.lowercased() == "ipsw",
+                  let values = try? file.resourceValues(forKeys: Set(keys)),
+                  values.isRegularFile == true, values.isSymbolicLink == false else { return false }
+            var value: UInt8 = 0
+            return getxattr(file.path, marker, &value, 1, 0, XATTR_NOFOLLOW) == 1 && value == 1
+        }
     }
 
     static func size(in directory: URL) -> Int64 {
@@ -219,7 +233,7 @@ enum CacheInspector {
         }
         for file in files where total > limit {
             let bytes = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            if (try? FileManager.default.removeItem(at: file)) != nil { total -= bytes }
+            if (try? FileManager.default.trashItem(at: file, resultingItemURL: nil)) != nil { total -= bytes }
         }
     }
 }

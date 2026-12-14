@@ -211,13 +211,13 @@ function run(a){
   const text=ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data,$.NSUTF8StringEncoding));
   let root; try { root=JSON.parse(text); } catch(e) { throw new Error('API вернул некорректный JSON: '+e.message); }
   let device=root;
-  if (Array.isArray(root)) device=root.find(x=>x && (x.identifier===a[1] || x.type===a[1])) || root[0] || {};
+  if (Array.isArray(root)) device=root.find(x=>x && (x.identifier===a[1] || x.type===a[1])) || {};
   if (root && root.device) device=root.device;
-  if (root && Array.isArray(root.devices)) device=root.devices.find(x=>x && (x.identifier===a[1] || x.type===a[1])) || root.devices[0] || {};
-  if (root && root.devices && !Array.isArray(root.devices) && root.devices[a[1]]) device=root.devices[a[1]];
+  if (root && Array.isArray(root.devices)) device=root.devices.find(x=>x && (x.identifier===a[1] || x.type===a[1])) || {};
+  if (root && root.devices && !Array.isArray(root.devices)) device=root.devices[a[1]] || {};
   if (root && Array.isArray(root.catalog)) device=root.catalog.find(x=>x && (x.identifier===a[1] || x.type===a[1])) || {};
-  let list=arr(device.firmwares);
-  if (!list.length && root && Array.isArray(root.firmwares)) list=root.firmwares;
+  if ((device.identifier || device.type || a[1]) !== a[1]) device={};
+  const list=arr(device.firmwares);
   const includeBeta=a[2] === '1';
   const normalized=list.map(x=>{
     const version=str(x.version || x.osVersion);

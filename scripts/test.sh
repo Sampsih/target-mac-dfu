@@ -11,7 +11,9 @@ if [[ -n "${TARGET_MAC_DFU_SDK:-}" ]]; then
 fi
 
 /bin/mkdir -p "$MODULE_CACHE" "$ROOT/.build"
-/bin/zsh -n "$ROOT/Resources/backend.zsh" "$ROOT/scripts/build.sh" "$ROOT/scripts/package.sh" "$ROOT/scripts/notarize.sh"
+for script in "$ROOT/Resources/backend.zsh" "$ROOT"/scripts/*.sh; do
+  /bin/zsh -n "$script"
+done
 /usr/bin/osascript -l JavaScript "$ROOT/Tests/DeviceParserTests.js" "$ROOT/Resources/device-parser.js"
 
 TARGET_MAC_DFU_FAKE=1 "$ROOT/Resources/backend.zsh" self-test >/dev/null
@@ -19,6 +21,8 @@ TARGET_MAC_DFU_FAKE=1 "$ROOT/Resources/backend.zsh" dfu | /usr/bin/grep -q 'STAG
 TARGET_MAC_DFU_FAKE=1 "$ROOT/Resources/backend.zsh" recover restore 0xDEMO "$ROOT/README.md" | /usr/bin/grep -q 'restore: 100%'
 "$ROOT/Resources/backend.zsh" firmwares Mac14,7 localCatalog "$ROOT/examples/custom-catalog.json" 1 \
   | /usr/bin/grep -q '"build":"24F74"'
+"$ROOT/Resources/backend.zsh" firmwares Mac99,1 localCatalog "$ROOT/examples/custom-catalog.json" 1 \
+  | /usr/bin/grep -q '"firmwares":\[\]'
 
 CLANG_MODULE_CACHE_PATH="$MODULE_CACHE" SWIFT_MODULE_CACHE_PATH="$MODULE_CACHE" \
 /usr/bin/xcrun swiftc "${SDK_ARGS[@]}" \

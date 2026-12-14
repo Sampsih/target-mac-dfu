@@ -2,11 +2,11 @@ import SwiftUI
 import AppKit
 
 enum InterfaceMetrics {
-    static let cardCorner: CGFloat = 22
+    static let cardCorner: CGFloat = 16
     static let innerCorner: CGFloat = 12
-    static let cardPadding: CGFloat = 20
+    static let cardPadding: CGFloat = 18
     static let pagePadding: CGFloat = 24
-    static let sectionSpacing: CGFloat = 18
+    static let sectionSpacing: CGFloat = 16
     static let controlSpacing: CGFloat = 10
     static let sidebarWidth: CGFloat = 216
 }
@@ -22,41 +22,17 @@ struct AppBackdrop: View {
 }
 
 struct GlassCard<Content: View>: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     private let content: Content
     init(@ViewBuilder content: () -> Content) { self.content = content() }
 
-    private var cardContent: some View {
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: InterfaceMetrics.cardCorner, style: .continuous)
         content
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .padding(InterfaceMetrics.cardPadding)
-    }
-
-    private var outline: some View {
-        RoundedRectangle(cornerRadius: InterfaceMetrics.cardCorner, style: .continuous)
-            .stroke(Color.primary.opacity(contrast == .increased ? 0.45 : 0.10), lineWidth: 1)
-    }
-
-    @ViewBuilder
-    var body: some View {
-        if reduceTransparency {
-            cardContent
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: InterfaceMetrics.cardCorner))
-                .overlay(outline)
-        } else {
-            fallbackCard
-        }
-    }
-
-    private var fallbackCard: some View {
-        cardContent
-            .background(
-                Color(nsColor: .controlBackgroundColor),
-                in: RoundedRectangle(cornerRadius: InterfaceMetrics.cardCorner, style: .continuous)
-            )
-            .overlay(outline)
-            .shadow(color: .black.opacity(0.035), radius: 6, y: 2)
+            .background(Color(nsColor: .controlBackgroundColor), in: shape)
+            .overlay(shape.strokeBorder(Color.primary.opacity(contrast == .increased ? 0.55 : 0.14)))
     }
 }
 
@@ -101,58 +77,36 @@ struct Sidebar: View {
             }
             .padding(.vertical, 20)
 
-            VStack(spacing: 3) {
-                ForEach(workflowItems) { navigationButton(for: $0) }
-                Divider().padding(.vertical, 5)
-                ForEach(utilityItems) { navigationButton(for: $0) }
-                navigationButton(for: .settings)
+            List(selection: Binding<SectionItem?>(
+                get: { selection },
+                set: { if let item = $0 { selection = item } }
+            )) {
+                Section {
+                    ForEach(workflowItems) { row($0) }
+                }
+                Section {
+                    ForEach(utilityItems) { row($0) }
+                    row(.settings)
+                }
             }
-
-            Spacer()
-            Label(
-                settings.demoMode
-                    ? L10n.text("Демо-адаптер", "Demo adapter", settings.language)
-                    : L10n.text("Безопасный режим", "Safety mode", settings.language),
-                systemImage: settings.demoMode ? "testtube.2" : "checkmark.shield.fill"
-            )
-            .font(.caption.bold())
-            .foregroundStyle(settings.demoMode ? .orange : .green)
-            .padding(9)
-            .frame(maxWidth: .infinity)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: InterfaceMetrics.innerCorner))
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            if settings.demoMode {
+                Label(L10n.text("Демо-режим", "Demo mode", settings.language), systemImage: "testtube.2")
+                    .font(.callout.weight(.medium))
+                    .padding(.bottom, 18)
+            }
         }
-        .padding(12)
         .frame(width: InterfaceMetrics.sidebarWidth)
         .background { NavigationSurface() }
         .overlay(alignment: .trailing) { Rectangle().fill(.separator).frame(width: 1) }
     }
 
-    private func navigationButton(for item: SectionItem) -> some View {
-        Button {
-            selection = item
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: item.icon).frame(width: 19)
-                Text(item.title(settings.language)).font(.callout.weight(selection == item ? .semibold : .regular))
-                Spacer()
-            }
-            .padding(.horizontal, 11)
-            .frame(height: 37)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selection == item ? .isSelected : [])
-        .foregroundStyle(.primary)
-        .background(
-            selection == item ? AnyShapeStyle(Color.primary.opacity(0.09)) : AnyShapeStyle(.clear),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .overlay {
-            if selection == item {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(.white.opacity(0.28), lineWidth: 0.7)
-            }
-        }
+    private func row(_ item: SectionItem) -> some View {
+        Label(item.title(settings.language), systemImage: item.icon)
+            .frame(minHeight: 30)
+            .listRowSeparator(.hidden)
+            .tag(item)
     }
 }
 
@@ -177,9 +131,10 @@ struct ContentView: View {
                         case .settings: SettingsView(model: model)
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 660, alignment: .top)
+                    .frame(maxWidth: .infinity, alignment: .top)
                     .padding(InterfaceMetrics.pagePadding)
                 }
+                .id(model.selection)
                 StatusBar(model: model)
             }
         }
@@ -193,6 +148,14 @@ struct ContentView: View {
         ) {
             Button("OK", role: .cancel) { }
         } message: { Text(model.lastError ?? "") }
+        .onChange(of: settings.firmwareSource) { model.invalidateCatalog() }
+        .onChange(of: settings.includeBetaFirmwares) { model.invalidateCatalog() }
+        .onChange(of: settings.localCatalogPath) { model.invalidateCatalog() }
+        .onChange(of: settings.customFirmwareURL) { model.invalidateCatalog() }
+        .onChange(of: settings.downloadDirectoryPath) {
+            model.preflightChecks = []
+            model.updateCacheSize()
+        }
         .onChange(of: settings.demoMode) {
             guard !model.controlsLocked else { return }
             Task { await model.refreshDevice(silent: false) }
@@ -213,7 +176,7 @@ struct PageHeader: View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.largeTitle.weight(.semibold))
-                Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                if !subtitle.isEmpty { Text(subtitle).font(.callout).foregroundStyle(.secondary) }
             }
             Spacer()
             action
@@ -252,7 +215,8 @@ struct ToolSetupCard: View {
                 Button(L10n.text("Проверить снова", "Check Again", model.language), systemImage: "arrow.clockwise") {
                     model.checkToolchainNow()
                 }
-                Button("", systemImage: "questionmark.circle") { model.openConfiguratorHelp() }
+                Button(L10n.text("Инструкция Apple", "Apple instructions", model.language), systemImage: "questionmark.circle") { model.openConfiguratorHelp() }
+                    .labelStyle(.iconOnly)
                     .help(L10n.text("Инструкция Apple", "Apple instructions", model.language))
             }
         }
@@ -292,12 +256,8 @@ struct OverviewView: View {
         VStack(spacing: InterfaceMetrics.sectionSpacing) {
             PageHeader(
                 title: L10n.text("Восстановление Mac", "Restore a Mac", model.language),
-                subtitle: L10n.text(
-                    "Приложение проведёт вас от подключения кабеля до чистой установки macOS.",
-                    "The app guides you from connecting the cable to a clean macOS installation.",
-                    model.language
-                ),
-                action: AnyView(Button(L10n.text("Обновить", "Refresh", model.language), systemImage: "arrow.clockwise") {
+                subtitle: "",
+                action: AnyView(Button(L10n.text("Проверить DFU", "Check DFU", model.language), systemImage: "arrow.clockwise") {
                     Task { await model.refreshDevice(silent: false) }
                 }.disabled(model.controlsLocked))
             )
@@ -311,23 +271,17 @@ struct OverviewView: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 32) {
                         DevicePortrait(model: model).frame(minWidth: 280)
-                        PrimaryActionCard(model: model).frame(minWidth: 350)
+                        PrimaryActionCard(model: model).frame(minWidth: 350, maxWidth: .infinity, alignment: .leading)
                     }
                     VStack(spacing: 24) {
                         DevicePortrait(model: model)
                         PrimaryActionCard(model: model)
                     }
                 }
-                .padding(12)
             }
 
-            if model.device != nil {
+            if model.device != nil && model.sessionPhase != .completed {
                 FirmwareList(model: model, compact: true)
-                HStack {
-                    Button(L10n.text("Только скачать", "Download Only", model.language), systemImage: "arrow.down.circle") { model.downloadOnly() }
-                        .disabled(model.selectedFirmware == nil || model.controlsLocked)
-                    Spacer()
-                }
             }
         }
     }
@@ -363,7 +317,9 @@ struct WorkflowProgressCard: View {
             Text(title).font(.callout.weight(active ? .semibold : .regular)).foregroundStyle(active ? .primary : .secondary)
         }
         .frame(minWidth: 88)
+        .accessibilityElement(children: .combine)
         .accessibilityLabel("\(number). \(title)")
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private func connector(after number: Int) -> some View {
@@ -386,9 +342,13 @@ struct PrimaryActionCard: View {
 
     private var actionSummary: some View {
             VStack(alignment: .leading, spacing: 12) {
-                    Text(kicker).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                    if let firmware = model.selectedFirmware, model.sessionPhase != .completed {
+                        Text("macOS \(firmware.version) · \(firmware.build)").font(.headline)
+                    } else {
+                        Text(kicker).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                    }
                     Text(title).font(.title.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                    Text(explanation).font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(explanation).font(.body).foregroundStyle(.primary.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
             }
     }
 
@@ -396,7 +356,6 @@ struct PrimaryActionCard: View {
         Button(buttonTitle, systemImage: buttonIcon, action: action)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .tint(accent)
                     .disabled(model.controlsLocked)
     }
 
@@ -413,7 +372,7 @@ struct PrimaryActionCard: View {
         if !model.dfuDetected { return L10n.text("Отправьте подключённый Mac в DFU", "Send the connected Mac to DFU", model.language) }
         if model.device == nil { return L10n.text("Установите Automation Tools", "Install Automation Tools", model.language) }
         if model.selectedFirmware == nil { return L10n.text("Выберите подходящую IPSW", "Choose a compatible IPSW", model.language) }
-        return L10n.text("Проверьте выбор и запустите Restore", "Review and start Restore", model.language)
+        return L10n.text("Проверьте прошивку", "Review your firmware", model.language)
     }
     private var explanation: String {
         if model.sessionPhase == .completed { return model.detail }
@@ -442,15 +401,6 @@ struct PrimaryActionCard: View {
         if model.selectedFirmware == nil { return "books.vertical.fill" }
         return "arrow.right.circle.fill"
     }
-    private var icon: String {
-        if !model.dfuDetected { return "laptopcomputer.and.arrow.down" }
-        if model.device == nil { return "wrench.and.screwdriver.fill" }
-        if model.selectedFirmware == nil { return "externaldrive.badge.questionmark" }
-        return "checkmark.shield.fill"
-    }
-    private var accent: Color {
-        .accentColor
-    }
     private func action() {
         if model.sessionPhase == .completed { model.openAppleDFUGuide() }
         else if !model.dfuDetected { model.enterDFU() }
@@ -465,19 +415,19 @@ struct DevicePortrait: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 10) {
             ZStack {
                 Image(systemName: "laptopcomputer")
                     .resizable().scaledToFit()
                     .foregroundStyle(.secondary)
-                    .frame(width: 200, height: 130)
+                    .frame(width: 150, height: 96)
                 Image(systemName: model.dfuDetected ? "checkmark.circle.fill" : "cable.connector")
                     .font(.system(size: 28, weight: .medium))
                     .foregroundStyle(model.dfuDetected ? Color.green : Color.secondary)
                     .offset(y: -8)
             }
             .accessibilityHidden(true)
-            Text(model.deviceName).font(.title3.weight(.semibold))
+            Text(model.device == nil ? "Mac" : model.deviceName).font(.title3.weight(.semibold))
                 .multilineTextAlignment(.center)
             Label(model.sessionPhase == .completed ? L10n.text("Restore завершён", "Restore complete", model.language) : model.dfuDetected ? "DFU" : L10n.text("Не подключён", "Disconnected", model.language),
                   systemImage: model.dfuDetected || model.sessionPhase == .completed ? "checkmark.circle.fill" : "circle.dashed")
@@ -486,13 +436,13 @@ struct DevicePortrait: View {
                 .background(Color.primary.opacity(0.05), in: Capsule())
             if let device = model.device {
                 Text("\(device.type)  ·  ECID \(device.maskedECID)")
-                    .font(.system(.caption, design: .monospaced))
+                    .font(.system(.callout, design: .monospaced))
                     .foregroundStyle(.secondary).textSelection(.enabled)
                     .multilineTextAlignment(.center)
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
+        .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
     }
 }
@@ -572,6 +522,13 @@ struct FirmwareList: View {
     @ObservedObject var model: AppModel
     let compact: Bool
 
+    private var visibleFirmwares: [Firmware] {
+        guard compact, model.firmwares.count > 4 else { return model.firmwares }
+        let first = Array(model.firmwares.prefix(4))
+        guard let selected = model.selectedFirmware, !first.contains(selected) else { return first }
+        return Array(first.prefix(3)) + [selected]
+    }
+
     var body: some View {
         GlassCard {
             VStack(alignment: .leading, spacing: InterfaceMetrics.controlSpacing) {
@@ -597,9 +554,20 @@ struct FirmwareList: View {
                     .frame(minHeight: compact ? 148 : 250)
                 } else {
                     VStack(spacing: 5) {
-                        ForEach(compact ? Array(model.firmwares.prefix(4)) : model.firmwares) { firmware in
+                        ForEach(visibleFirmwares) { firmware in
                             FirmwareRow(model: model, firmware: firmware)
                         }
+                    }
+                    Divider()
+                    HStack {
+                        if compact && model.firmwares.count > 4 {
+                            Button(SectionItem.library.title(model.language)) { model.selection = .library }
+                        }
+                        Spacer()
+                        Button(L10n.text("Только скачать", "Download Only", model.language), systemImage: "arrow.down.circle") {
+                            model.downloadOnly()
+                        }
+                        .disabled(model.selectedFirmware == nil || model.controlsLocked)
                     }
                 }
             }
@@ -614,35 +582,38 @@ struct FirmwareRow: View {
     let firmware: Firmware
     var body: some View {
         let selected = model.selectedFirmware == firmware
+        let local = model.isDownloaded(firmware)
+        let size = firmware.size > 0 ? firmware.sizeText : L10n.text("Размер при загрузке", "Size on download", model.language)
         Button {
             model.selectedFirmware = firmware
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 7) {
                         Text("macOS \(firmware.version)").font(.headline)
                         if firmware.isBeta {
                             Text("BETA").font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(.orange.opacity(0.22), in: Capsule()).foregroundStyle(selected ? .white : .orange)
+                                .background(.orange.opacity(0.18), in: Capsule())
                         }
                     }
-                    Text("\(firmware.build) · \(firmware.date)").font(.caption).opacity(0.8)
+                    Text([firmware.build, firmware.date].filter { !$0.isEmpty }.joined(separator: " · ")).font(.callout).foregroundStyle(.primary.opacity(0.8))
                 }
                 Spacer()
-                Text(firmware.size > 0 ? firmware.sizeText : L10n.text("Размер при загрузке", "Size on download", model.language)).font(.caption)
-                Image(systemName: model.isDownloaded(firmware) ? "checkmark.icloud.fill" : "icloud.and.arrow.down")
-                    .foregroundStyle(model.isDownloaded(firmware) ? .green : (selected ? .white : .secondary))
+                Text(size).font(.callout).monospacedDigit()
+                Image(systemName: local ? "checkmark.icloud.fill" : "icloud.and.arrow.down")
+                    .foregroundStyle(local ? Color.green : Color.secondary)
             }
-            .padding(.horizontal, 10).frame(height: 44)
-            .foregroundStyle(selected ? .white : .primary)
-            .background(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(selected ? Color.accentColor.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(model.controlsLocked)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityLabel("macOS \(firmware.version), build \(firmware.build), \(firmware.sizeText)")
+        .accessibilityLabel("macOS \(firmware.version), \(firmware.build), \(size)")
+        .accessibilityValue(local ? L10n.text("На диске", "On disk", model.language) : "")
     }
 }
 
@@ -675,8 +646,8 @@ struct DFUGuideView: View {
         VStack(alignment: .leading, spacing: InterfaceMetrics.sectionSpacing) {
             PageHeader(
                 title: L10n.text("DFU одним нажатием", "One-Click DFU", model.language),
-                subtitle: L10n.text("Подключите Target Mac кабелем и отправьте аппаратную команду DFU.", "Connect the target Mac and send the hardware DFU command.", model.language),
-                action: AnyView(Button(L10n.text("Проверить DFU", "Check DFU", model.language), systemImage: "arrow.clockwise") { model.checkDFUPresenceNow() }.disabled(model.busy))
+                subtitle: "",
+                action: AnyView(Button(L10n.text("Проверить DFU", "Check DFU", model.language), systemImage: "arrow.clockwise") { model.checkDFUPresenceNow() }.disabled(model.controlsLocked))
             )
             GlassCard {
                 HStack(spacing: 16) {
@@ -705,10 +676,12 @@ struct DFUGuideView: View {
                             Button(L10n.text("Таблица DFU-портов Apple", "Apple DFU Port Table", model.language), systemImage: "safari") { model.openAppleDFUPortGuide() }
                             Button(L10n.text("Открыть Finder", "Open Finder", model.language), systemImage: "face.smiling") { model.openFinder() }
                         }
-                        if model.busy {
+                        if model.sessionPhase == .enteringDFU {
                             ProgressView().controlSize(.small)
                         }
-                        Text(model.detail).font(.caption).foregroundStyle(model.sessionPhase == .failed ? .red : .secondary)
+                        if model.sessionPhase == .enteringDFU || model.sessionPhase == .failed {
+                            Text(model.detail).font(.callout)
+                        }
                     }
                     Spacer()
                 }
@@ -737,6 +710,7 @@ struct DFUGuideView: View {
                             L10n.text("1. Отключите Target Mac от питания.\n2. Нажмите и удерживайте кнопку Power.\n3. Не отпуская Power, подключите питание.\n4. Продолжайте удерживать Power до 10 секунд, пока DFU не появится в Finder.", "1. Unplug the target Mac from power.\n2. Press and hold Power.\n3. While holding Power, reconnect power.\n4. Keep holding Power for up to 10 seconds until DFU appears in Finder.", model.language)
                         )
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                     Text(L10n.text(
                         "Если Host Mac попросит разрешить подключение аксессуара, отпустите удерживаемые клавиши на Target Mac, разблокируйте Host Mac при необходимости и нажмите «Разрешить». В режиме DFU экран Target Mac остаётся чёрным.",
                         "If the host Mac asks to allow the accessory, release the keys you are holding on the target Mac, unlock the host Mac if needed, and click Allow. The target Mac screen stays blank in DFU.",
@@ -751,10 +725,10 @@ struct DFUGuideView: View {
     private func manualCard(_ title: String, _ text: String) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             Text(title).font(.headline)
-            Text(text).font(.callout).foregroundStyle(.secondary).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+            Text(text).font(.callout).foregroundStyle(.primary.opacity(0.8)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.quaternary.opacity(0.7), in: RoundedRectangle(cornerRadius: InterfaceMetrics.innerCorner))
     }
 }
@@ -785,13 +759,13 @@ struct LibraryView: View {
                 subtitle: L10n.text("Совместимые образы из выбранного каталога для определённой модели.", "Model-compatible images from the selected device catalog.", model.language),
                 action: AnyView(HStack {
                     Button(L10n.text("Импорт IPSW", "Import IPSW", model.language), systemImage: "square.and.arrow.down") { model.importIPSW() }
-                    Button(L10n.text("Обновить", "Refresh", model.language), systemImage: "arrow.clockwise") { model.refreshFirmwares() }.disabled(model.device == nil || model.controlsLocked)
+                        .disabled(model.selectedFirmware == nil || model.controlsLocked)
                 })
             )
             FirmwareList(model: model, compact: false)
             GlassCard {
                 HStack {
-                    Label(L10n.text("Проверка перед использованием: размер и SHA-1 из доверенного каталога. Несовпадение блокирует операцию.", "Pre-use validation: catalog size and SHA-1. Any mismatch blocks the operation.", model.language), systemImage: "checkmark.seal.fill")
+                    Label(L10n.text("Приложение проверит манифест IPSW, а также размер и контрольную сумму, если они указаны в каталоге.", "The app checks the IPSW manifest and any size or checksum supplied by the catalog.", model.language), systemImage: "checkmark.seal.fill")
                     Spacer()
                     Text(model.lastCatalogRefresh?.formatted(date: .abbreviated, time: .shortened) ?? "—").font(.caption).foregroundStyle(.secondary)
                 }
@@ -821,26 +795,16 @@ struct DownloadsView: View {
                             Text(manager.activeFirmware?.filename ?? L10n.text("Выберите IPSW в библиотеке", "Choose an IPSW in the library", model.language)).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Text(manager.speedText).monospacedDigit().foregroundStyle(.secondary)
+                        Text(manager.speedText(model.language)).monospacedDigit().foregroundStyle(.secondary)
                     }
-                    ProgressView(value: manager.progress).progressViewStyle(.linear).tint(.blue)
-                    HStack {
-                        Text(manager.progressText).monospacedDigit().font(.headline)
-                        Spacer()
-                        if let seconds = manager.estimatedSecondsRemaining, manager.phase == .downloading {
-                            Label(
-                                L10n.text(
-                                    "Осталось примерно {time}",
-                                    "About {time} remaining",
-                                    model.language,
-                                    replacing: ["time": Self.duration(seconds)]
-                                ),
-                                systemImage: "clock"
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    if manager.phase == .idle {
+                        Button(SectionItem.library.title(model.language), systemImage: SectionItem.library.icon) { model.selection = .library }
+                    } else {
+                        if manager.phase.isActive {
+                            ProgressView(value: manager.phase == .validating ? nil : manager.progressValue)
+                                .progressViewStyle(.linear)
                         }
-                        phaseText
+                        transferStatus
                     }
                     HStack {
                         if manager.phase == .downloading {
@@ -866,9 +830,30 @@ struct DownloadsView: View {
             GlassCard {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L10n.text("Продолжение после перезапуска", "Resume after restart", model.language)).font(.headline)
-                    Text(L10n.text("При штатном выходе активная URLSession-загрузка сохраняет resume-data. После следующего запуска она отображается как приостановленная и может быть продолжена.", "On normal quit, the active URLSession download saves resume data. On the next launch it appears paused and can be resumed.", model.language)).foregroundStyle(.secondary)
+                    Text(L10n.text("Если сервер поддерживает докачку, после перезапуска приложения можно продолжить с места остановки.", "If the server supports it, you can resume the download after reopening the app.", model.language)).foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+
+    private var transferStatus: some View {
+        HStack {
+            Text(manager.progressText).monospacedDigit().font(.headline)
+            Spacer()
+            if let seconds = manager.estimatedSecondsRemaining, manager.phase == .downloading {
+                Label(
+                    L10n.text(
+                        "Осталось примерно {time}",
+                        "About {time} remaining",
+                        model.language,
+                        replacing: ["time": Self.duration(seconds)]
+                    ),
+                    systemImage: "clock"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            phaseText
         }
     }
 
@@ -1067,10 +1052,10 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: InterfaceMetrics.sectionSpacing) {
             PageHeader(
                 title: L10n.text("Настройки", "Settings", settings.language),
-                subtitle: L10n.text("Только основные параметры — без лишней сложности.", "Only the essential options, kept simple.", settings.language),
+                subtitle: "",
                 action: nil
             )
-            Picker("", selection: $navigation.section) {
+            Picker(SectionItem.settings.title(settings.language), selection: $navigation.section) {
                 ForEach(SettingsSection.allCases) { item in
                     Label(item.title(settings.language), systemImage: item.icon).tag(item)
                 }
@@ -1095,7 +1080,7 @@ struct SettingsView: View {
                 HStack {
                     Text(L10n.text("Язык", "Language", settings.language))
                     Spacer()
-                    Picker("", selection: $settings.language) {
+                    Picker(L10n.text("Язык", "Language", settings.language), selection: $settings.language) {
                         ForEach(AppLanguage.allCases) { language in Text(language.title).tag(language) }
                     }
                     .labelsHidden().pickerStyle(.menu).frame(width: 180)
@@ -1106,7 +1091,8 @@ struct SettingsView: View {
         GlassCard {
             VStack(alignment: .leading, spacing: InterfaceMetrics.controlSpacing) {
                 Label(L10n.text("Папка IPSW", "IPSW Folder", settings.language), systemImage: "folder.fill").font(.title3.bold())
-                Text(settings.downloadDirectoryPath).font(.callout).textSelection(.enabled).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text((settings.downloadDirectoryPath as NSString).abbreviatingWithTildeInPath)
+                    .font(.callout).textSelection(.enabled).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 HStack {
                     Button(L10n.text("Выбрать папку…", "Choose Folder…", settings.language), systemImage: "folder.badge.gearshape") { settings.chooseDownloadDirectory(); model.updateCacheSize() }.disabled(model.downloads.phase.isActive)
                     Button(L10n.text("Открыть", "Open", settings.language)) { model.revealDownloads() }
@@ -1226,16 +1212,25 @@ struct StatusBar: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: icon).foregroundStyle(color)
-            Text(model.status).font(.headline)
+            if downloads.phase == .paused && !model.busy {
+                Text(L10n.text("Приостановлено", "Paused", model.language)).font(.headline)
+            } else if downloads.phase == .validating {
+                Text(L10n.text("Проверка IPSW", "Validating IPSW", model.language)).font(.headline)
+            } else if downloads.phase == .downloading {
+                Text(L10n.text("Скачивается", "Downloading", model.language)).font(.headline)
+            } else {
+                Text(model.status).font(.headline)
+            }
             if downloads.phase == .downloading {
-                ProgressView(value: downloads.progress).frame(width: 150)
+                ProgressView(value: downloads.progressValue).frame(width: 150)
                 Text(downloads.progressText).monospacedDigit().font(.caption)
             } else if model.isRecoveryRunning {
                 ProgressView(value: model.recoveryProgress).frame(width: 150)
                 Text("\(Int(model.recoveryProgress * 100))%").monospacedDigit().font(.caption)
             }
             Spacer()
-            Text(model.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(downloads.phase.isActive || (downloads.phase == .paused && !model.busy) ? downloads.activeFirmware?.filename ?? "" : model.detail)
+                .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
         }
         .padding(.horizontal, 16).frame(height: 44).background(.ultraThinMaterial)
     }

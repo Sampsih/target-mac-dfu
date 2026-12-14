@@ -10,7 +10,11 @@ final class AppModel: ObservableObject {
     @Published var device: DeviceInfo?
     @Published var deviceName = "Подключённый Mac"
     @Published var firmwares: [Firmware] = []
-    @Published var selectedFirmware: Firmware?
+    @Published var selectedFirmware: Firmware? {
+        didSet {
+            if oldValue != selectedFirmware { preflightChecks = [] }
+        }
+    }
     @Published var sessionPhase: SessionPhase = .disconnected
     @Published var status = "Готово"
     @Published var detail = "Ожидание подключения"
@@ -38,6 +42,7 @@ final class AppModel: ObservableObject {
     private var pendingJob: (kind: RecoveryKind, device: DeviceInfo, firmware: Firmware)?
     private var monitorTask: Task<Void, Never>?
     private var downloadObservation: AnyCancellable?
+    private var catalogRequested = false
 
     init(backend: BackendServing = BackendClient(), startMonitoring: Bool = true) {
         self.backend = backend
@@ -75,7 +80,7 @@ final class AppModel: ObservableObject {
             firmwareReady: selectedFirmware.map { isDownloaded($0) } == true && !downloads.phase.isActive)
     }
     var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.2"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.3"
     }
     var preflightReady: Bool {
         !preflightChecks.isEmpty && !preflightChecks.contains(where: \.blocksRestore)
@@ -206,7 +211,7 @@ final class AppModel: ObservableObject {
             let found = try JSONDecoder().decode(DeviceInfo.self, from: Data(output.utf8))
             let changed = found != device
             device = found
-            if changed { preflightChecks = [] }
+            if changed { invalidateCatalog() }
             dfuDetected = true
             sessionPhase = .connected
             status = "DFU Mode"
@@ -215,16 +220,14 @@ final class AppModel: ObservableObject {
                 "Mac detected and ready for safety checks",
                 language
             )
-            if changed || firmwares.isEmpty, settings.automaticCatalogRefresh {
+            if !catalogRequested, settings.automaticCatalogRefresh {
                 await loadFirmwares()
             }
         } catch {
             if (error as NSError).code == 20 {
                 device = nil
-                preflightChecks = []
                 dfuDetected = false
-                firmwares = []
-                selectedFirmware = nil
+                invalidateCatalog()
                 sessionPhase = .failed
                 status = L10n.text("Подключено несколько Mac", "Multiple Macs connected", language)
                 detail = L10n.text("Оставьте подключённым только один Target Mac и проверьте DFU снова.", "Leave only one target Mac connected and check DFU again.", language)
@@ -246,8 +249,7 @@ final class AppModel: ObservableObject {
                presence.detected {
                 device = nil
                 dfuDetected = true
-                firmwares = []
-                selectedFirmware = nil
+                invalidateCatalog()
                 sessionPhase = .connected
                 status = "DFU Mode"
                 detail = L10n.text(
@@ -259,10 +261,7 @@ final class AppModel: ObservableObject {
             }
             device = nil
             dfuDetected = false
-            preflightChecks = []
-            deviceName = L10n.text("Подключённый Mac", "Connected Mac", language)
-            firmwares = []
-            selectedFirmware = nil
+            invalidateCatalog()
             sessionPhase = .disconnected
             status = L10n.text("Готово", "Ready", language)
             detail = L10n.text(
@@ -274,8 +273,18 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func invalidateCatalog() {
+        catalogRequested = false
+        firmwares = []
+        selectedFirmware = nil
+        preflightChecks = []
+        lastCatalogRefresh = nil
+        deviceName = device?.type ?? L10n.text("Подключённый Mac", "Connected Mac", language)
+    }
+
     func loadFirmwares() async {
         guard let device else { return }
+        catalogRequested = true
         backend.demoMode = settings.demoMode
         do {
             let source = try firmwareSourceArguments()
@@ -287,6 +296,9 @@ final class AppModel: ObservableObject {
                 onOutput: nil
             )
             let response = try JSONDecoder().decode(FirmwareResponse.self, from: Data(output.utf8))
+            guard response.identifier == device.type, response.firmwares.allSatisfy(\.validFileMetadata) else {
+                throw AppError.message(L10n.text("Проверьте модель Mac, имена и размеры файлов в каталоге IPSW.", "Check the Mac model, filenames and sizes in the IPSW catalog.", language))
+            }
             deviceName = response.name.isEmpty ? device.type : response.name
             firmwares = (settings.includeBetaFirmwares || source.kind == .ipswBeta)
                 ? response.firmwares
@@ -305,6 +317,9 @@ final class AppModel: ObservableObject {
                 replacing: ["count": String(firmwares.count)]
             )
         } catch {
+            invalidateCatalog()
+            // An empty or unavailable catalog must not trigger an alert every four seconds.
+            catalogRequested = true
             lastError = error.localizedDescription
             status = L10n.text("Ошибка каталога IPSW", "IPSW catalog error", language)
             detail = error.localizedDescription
@@ -385,6 +400,7 @@ final class AppModel: ObservableObject {
 
     func downloadOnly() {
         guard !controlsLocked, let firmware = selectedFirmware else { return }
+        guard downloads.phase != .paused else { selection = .downloads; return }
         pendingJob = nil
         guard hasDownloadSpace(for: firmware) else { return }
         sessionPhase = .downloading
@@ -409,6 +425,7 @@ final class AppModel: ObservableObject {
     }
 
     func requestRecovery() {
+        guard downloads.phase != .paused else { selection = .downloads; return }
         guard dfuDetected, let device, let firmware = selectedFirmware, beginOperation(.preflight) else { return }
         Task {
             defer { finishOperation() }
@@ -597,8 +614,10 @@ final class AppModel: ObservableObject {
                 settings.ensureDownloadDirectory()
                 let destination = localURL(for: firmware)
                 if source.standardizedFileURL != destination.standardizedFileURL {
-                    try? FileManager.default.removeItem(at: destination)
-                    try FileManager.default.copyItem(at: source, to: destination)
+                    try await Task.detached {
+                        try FileManager.default.copyItem(at: source, to: destination)
+                        CacheInspector.markManaged(destination)
+                    }.value
                 }
                 downloadedPath = destination.path
                 sessionPhase = .connected
@@ -606,7 +625,6 @@ final class AppModel: ObservableObject {
                 detail = destination.path
                 updateCacheSize()
             } catch {
-                quarantine(source)
                 sessionPhase = .failed
                 lastError = error.localizedDescription
                 status = L10n.text("IPSW отклонён", "IPSW rejected", language)
@@ -864,13 +882,6 @@ final class AppModel: ObservableObject {
             forKeys: [.volumeAvailableCapacityForImportantUsageKey]
         )
         return values?.volumeAvailableCapacityForImportantUsage
-    }
-
-    private func quarantine(_ url: URL) {
-        guard url.path.hasPrefix(settings.downloadDirectory.path) else { return }
-        let destination = url.deletingLastPathComponent()
-            .appendingPathComponent(url.lastPathComponent + ".invalid")
-        try? FileManager.default.moveItem(at: url, to: destination)
     }
 
     private static func percent(in text: String) -> Double? {
